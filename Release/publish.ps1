@@ -18,8 +18,10 @@ Invoke-Tool 'gh' @('auth','status')
 $remoteTag = & git -C $root ls-remote --tags origin "refs/tags/$tag"
 if ($LASTEXITCODE -ne 0) { throw 'Cannot query remote Git tags.' }
 if ($remoteTag) { throw "Tag already exists on remote: $tag" }
-$oldRelease = & gh release view $tag --repo 'PentiumY/TacticalRadioSoftware' --json tagName 2>$null
-if ($LASTEXITCODE -eq 0) { throw "GitHub release already exists: $tag" }
+$releaseJson = & gh release list --repo 'PentiumY/TacticalRadioSoftware' --limit 100 --json tagName
+if ($LASTEXITCODE -ne 0) { throw 'Cannot query existing GitHub releases.' }
+$existingReleases = @($releaseJson | ConvertFrom-Json)
+if ($existingReleases | Where-Object { $_.tagName -eq $tag }) { throw "GitHub release already exists: $tag" }
 $branch = (& git -C $root branch --show-current).Trim()
 if (-not $branch) { throw 'Detached HEAD. Check out the release branch.' }
 Invoke-Tool 'git' @('-C',$root,'push','origin',$branch)
