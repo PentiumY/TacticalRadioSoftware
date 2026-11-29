@@ -1,0 +1,52 @@
+{
+  "kind": "trs-mumble-client-synthetic-v1",
+  "config": {
+    "url": "http://127.0.0.1:3100",
+    "clients": 50,
+    "seconds": 4,
+    "pollMs": 200,
+    "discoveryMs": 2000,
+    "username": "TRS_Bench_001",
+    "placeId": "82118725615331",
+    "jobId": "studio-local",
+    "protocol": "v2"
+  },
+  "snapshots": 959,
+  "discoveries": 100,
+  "errors": 0,
+  "bytesReceived": 43647613,
+  "wireBytesReceived": 43647613,
+  "bandwidthBytesPerSec": 10334815.179839525,
+  "snapshotLatencyMs": {
+    "min": 0.8658999999999537,
+    "p50": 6.99369999999999,
+    "p95": 70.23270000000002,
+    "p99": 79.95980000000003,
+    "max": 108.0829,
+    "mean": 15.072967361835262
+  },
+  "discoveryLatencyMs": {
+    "min": 0.8912999999997737,
+    "p50": 36.79340000000002,
+    "p95": 134.8332,
+    "p99": 136.12850000000003,
+    "max": 146.5061,
+    "mean": 61.56270599999998
+  },
+  "snapshotBytes": {
+    "min": 45507,
+    "p50": 45507,
+    "p95": 45507,
+    "p99": 45507,
+    "max": 45507,
+    "mean": 45507
+  },
+  "playersSeen": 40,
+  "rssPeakBytes": 111697920,
+  "heapPeakBytes": 29244872,
+  "eventLoopDelayMs": {
+    "mean": 31.440156872180452,
+    "max": 95.485951,
+    "p95": 46.465023
+  }
+}

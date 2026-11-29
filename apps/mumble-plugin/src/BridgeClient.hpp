@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 namespace httplib { class Client; }
 
@@ -39,4 +40,6 @@ private:
     std::string m_mumbleUsername;
     std::string m_selectedRobloxUsername;
     std::thread m_thread;
+    std::uint64_t m_sequence = 0;
+    std::unordered_map<std::uint64_t, PlayerRadioState> m_v3Players;
 };

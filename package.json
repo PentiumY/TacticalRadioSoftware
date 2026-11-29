@@ -10,5 +10,8 @@
     "build:server": "npm --workspace apps/bridge-server run build",
     "start:server": "npm --workspace apps/bridge-server run start",
     "installer": "powershell -NoProfile -ExecutionPolicy Bypass -File ./build-installer.ps1"
+  },
+  "dependencies": {
+    "pino-pretty": "^13.2.0"
   }
 }

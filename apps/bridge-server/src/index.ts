@@ -3,10 +3,57 @@ import websocket from "@fastify/websocket";
 import { PlayerStateStore } from "./playerStateStore.js";
 import { TxLockStore } from "./txLockStore.js";
 
-const app = Fastify({ logger: true });
+const app = Fastify({ logger: process.env.TRS_BENCHMARK_QUIET === "1" ? false : true });
 const playerStates = new PlayerStateStore();
 const txLocks = new TxLockStore();
 await app.register(websocket);
+
+// Opt-in process metrics for a development bridge. Never expose this endpoint by default.
+if (process.env.TRS_BENCHMARK_ENABLED === "1") {
+  const byRoute = new Map<string, { count: number; requestBytes: number; responseBytes: number; latencyMs: number[] }>();
+  let metricsStartedAt = Date.now();
+  app.addHook("onRequest", async (request) => {
+    (request as typeof request & { benchmarkStart?: bigint }).benchmarkStart = process.hrtime.bigint();
+  });
+  app.addHook("onSend", async (request, _reply, payload) => {
+    const key = request.routeOptions.url ?? request.url.split("?")[0];
+    if (key.startsWith("/v1/dev/metrics")) return payload;
+    const item = byRoute.get(key) ?? { count: 0, requestBytes: 0, responseBytes: 0, latencyMs: [] };
+    item.count++;
+    item.requestBytes += Number(request.headers["content-length"] ?? 0) || 0;
+    item.responseBytes += typeof payload === "string" ? Buffer.byteLength(payload) : Buffer.isBuffer(payload) ? payload.length : 0;
+    const start = (request as typeof request & { benchmarkStart?: bigint }).benchmarkStart;
+    if (start) {
+      item.latencyMs.push(Number(process.hrtime.bigint() - start) / 1e6);
+      if (item.latencyMs.length > 10000) item.latencyMs.shift();
+    }
+    byRoute.set(key, item);
+    return payload;
+  });
+  app.get("/v1/dev/metrics", async (request, reply) => {
+    if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(request.ip))
+      return reply.code(403).send({ error: "local_only" });
+    const elapsedSeconds = Math.max(.001, (Date.now() - metricsStartedAt) / 1000);
+    return { nowMs: Date.now(), elapsedSeconds, memory: process.memoryUsage(), routes: Object.fromEntries(
+      [...byRoute].map(([path, item]) => [path, {
+        requests: item.count, requestBytes: item.requestBytes, responseBytes: item.responseBytes,
+        inboundBytesPerSec: item.requestBytes / elapsedSeconds,
+        outboundBytesPerSec: item.responseBytes / elapsedSeconds,
+        latencyMs: item.latencyMs.length ? {
+          mean: item.latencyMs.reduce((a, b) => a + b, 0) / item.latencyMs.length,
+          max: Math.max(...item.latencyMs)
+        } : { mean: 0, max: 0 }
+      }])
+    ) };
+  });
+  app.post("/v1/dev/metrics/reset", async (request, reply) => {
+    if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(request.ip))
+      return reply.code(403).send({ error: "local_only" });
+    byRoute.clear();
+    metricsStartedAt = Date.now();
+    return { ok: true };
+  });
+}
 
 type RadioEar = "left" | "right" | "both";
 type Vec3 = { x: number; y: number; z: number };
@@ -43,6 +90,7 @@ type StoredPlayerWithRadios = {
   speechMinDistance: number;
   speechMaxDistance: number;
   hearing: SpeechHearingOverride[];
+  hearingPacked?: Array<[number, number, number, number, number]>;
   frequency: string;
   isPtt: boolean;
   team?: string;
@@ -125,8 +173,12 @@ function normalizePlayer(
   const radios = Array.isArray(player.radios)
     ? player.radios.map((radio) => normalizeRadio(radio)).filter((radio) => radio.channel !== "")
     : undefined;
-  const hearing = Array.isArray(player.hearing)
-    ? player.hearing.map((entry) => normalizeHearingOverride(entry))
+  const hearingSource = Array.isArray(player.hearingPacked)
+    ? player.hearingPacked.map((item) => ({ remoteRobloxUserId: item[0], obstruction: item[1],
+      volumeMultiplier: item[2], maxDistanceMultiplier: item[3], muffled: item[4] === 1 }))
+    : player.hearing;
+  const hearing = Array.isArray(hearingSource)
+    ? hearingSource.map((entry) => normalizeHearingOverride(entry))
       .filter((entry): entry is SpeechHearingOverride => entry !== null)
     : [];
   return {
@@ -180,12 +232,20 @@ app.get<{
 app.post<{
   Body: { placeId: number; jobId: string; frequency: string; robloxUserId: number };
 }>("/v1/tx/start", async (request) =>
-  txLocks.requestTx({ ...request.body, ttlMs: 1200 })
+  txLocks.requestTx({ ...request.body, ttlMs: 3000 })
 );
 app.post<{
   Body: { placeId: number; jobId: string; frequency: string; robloxUserId: number; token: string };
 }>("/v1/tx/heartbeat", async (request) => ({
-  ok: txLocks.heartbeat({ ...request.body, ttlMs: 1200 })
+  ok: txLocks.heartbeat({ ...request.body, ttlMs: 3000 })
+}));
+app.post<{
+  Body: { heartbeats: Array<{ placeId: number; jobId: string; frequency: string; robloxUserId: number; token: string }> };
+}>("/v1/tx/heartbeats", async (request) => ({
+  results: (request.body.heartbeats ?? []).slice(0, 150).map((item) => ({
+    robloxUserId: item.robloxUserId, token: item.token,
+    ok: txLocks.heartbeat({ ...item, ttlMs: 3000 })
+  }))
 }));
 app.post<{
   Body: { placeId: number; jobId: string; frequency: string; robloxUserId: number; token: string };
@@ -206,6 +266,110 @@ app.get<{
     players: playerStates.listForServer(placeId, jobId),
     txLocks: txLocks.listForServer(placeId, jobId)
   };
+});
+
+// V2 is a complete but personalized view. Omitted remote users must be muted by V2 clients.
+const personalizedCache = new Map<string, { revision: number; body: string }>();
+function channelKey(value: string): string { return value.replace(/\s+/g, "").toUpperCase(); }
+function relevantToListener(local: StoredPlayerWithRadios, remote: StoredPlayerWithRadios): boolean {
+  const dx = local.position.x - remote.position.x;
+  const dy = local.position.y - remote.position.y;
+  const dz = local.position.z - remote.position.z;
+  const distanceSq = dx * dx + dy * dy + dz * dz;
+  if (distanceSq <= remote.speechMaxDistance * remote.speechMaxDistance) return true;
+  const listening = (local.radios ?? defaultRadiosForPlayer(local)).filter(r => r.listening);
+  return (remote.radios ?? defaultRadiosForPlayer(remote)).some(r =>
+    r.transmitting && distanceSq <= r.maxDistance * r.maxDistance &&
+    listening.some(l => channelKey(l.channel) === channelKey(r.channel))
+  );
+}
+app.get<{
+  Querystring: { placeId: string; jobId: string; localRobloxUsername?: string; localRobloxUserId?: string };
+}>("/v2/plugin/snapshot", async (request, reply) => {
+  const placeId = Number(request.query.placeId);
+  const jobId = request.query.jobId;
+  const username = (request.query.localRobloxUsername ?? "").toLowerCase();
+  const userId = numberOrZero(request.query.localRobloxUserId);
+  if (!Number.isFinite(placeId) || !jobId || (!username && !userId))
+    return reply.code(400).send({ error: "local_identity_required" });
+  const cacheKey = JSON.stringify([placeId, jobId, userId || username]);
+  const revision = playerStates.getRevision();
+  const cached = personalizedCache.get(cacheKey);
+  if (cached?.revision === revision) return reply.type("application/json").send(cached.body);
+  const players = playerStates.listForServer(placeId, jobId) as StoredPlayerWithRadios[];
+  const local = players.find(p => userId ? p.robloxUserId === userId : p.username?.toLowerCase() === username);
+  const included = local ? players.filter(p => p === local || relevantToListener(local, p)) : [];
+  const ids = new Set(included.map(p => p.robloxUserId));
+  const body = JSON.stringify({ protocolVersion: 2, complete: true, localRobloxUserId: local?.robloxUserId ?? 0,
+    players: included.map(p => {
+      const { updatedAtMs: _updatedAtMs, ...rest } = p;
+      return { ...rest, hearing: p === local ? p.hearing.filter(h => ids.has(h.remoteRobloxUserId)) : [] };
+    }), txLocks: txLocks.listForServer(placeId, jobId) });
+  personalizedCache.set(cacheKey, { revision, body });
+  if (personalizedCache.size > 256) personalizedCache.delete(personalizedCache.keys().next().value!);
+  return reply.type("application/json").send(body);
+});
+
+type DeltaEntry = { staticValue: Record<string, unknown>; dynamicValue: Record<string, unknown>; staticJson: string; dynamicJson: string };
+type DeltaView = { seq: number; revision: number; entries: Map<number, DeltaEntry>; hearingJson: string; fullBody: string; deltaBody: string; previousSeq: number };
+const deltaViews = new Map<string, DeltaView>();
+function makeDeltaEntry(player: StoredPlayerWithRadios): DeltaEntry {
+  const { position, lookVector, hearing: _hearing, isPtt, radioId, updatedAtMs: _updatedAtMs,
+    radios, ...staticFields } = player;
+  const radioStates = radios ?? defaultRadiosForPlayer(player);
+  const staticValue: Record<string, unknown> = { ...staticFields,
+    radios: radioStates.map(({ transmitting: _tx, ...radio }) => radio) };
+  const dynamicValue: Record<string, unknown> = { robloxUserId: player.robloxUserId, position, lookVector,
+    isPtt, radioId: radioId ?? "", txSlotIds: radioStates.filter(r => r.transmitting).map(r => r.id) };
+  return { staticValue, dynamicValue, staticJson: JSON.stringify(staticValue), dynamicJson: JSON.stringify(dynamicValue) };
+}
+app.get<{
+  Querystring: { placeId: string; jobId: string; localRobloxUsername?: string; localRobloxUserId?: string; since?: string };
+}>("/v3/plugin/snapshot", async (request, reply) => {
+  const placeId = Number(request.query.placeId);
+  const jobId = request.query.jobId;
+  const username = (request.query.localRobloxUsername ?? "").toLowerCase();
+  const userId = numberOrZero(request.query.localRobloxUserId);
+  if (!Number.isFinite(placeId) || !jobId || (!username && !userId))
+    return reply.code(400).send({ error: "local_identity_required" });
+  const cacheKey = JSON.stringify([placeId, jobId, userId || username]);
+  const since = Number(request.query.since ?? -1);
+  const revision = playerStates.getRevision();
+  let view = deltaViews.get(cacheKey);
+  if (!view || view.revision !== revision) {
+    const players = playerStates.listForServer(placeId, jobId) as StoredPlayerWithRadios[];
+    const local = players.find(p => userId ? p.robloxUserId === userId : p.username?.toLowerCase() === username);
+    const included = local ? players.filter(p => p === local || relevantToListener(local, p)) : [];
+    const ids = new Set(included.map(p => p.robloxUserId));
+    const entries = new Map(included.map(p => [p.robloxUserId, makeDeltaEntry(p)]));
+    const hearing = local ? local.hearing.filter(h => ids.has(h.remoteRobloxUserId)) : [];
+    const hearingJson = JSON.stringify(hearing);
+    const seq = (view?.seq ?? 0) + 1;
+    const fullBody = JSON.stringify({ protocolVersion: 3, complete: true, full: true, sequence: seq,
+      localRobloxUserId: local?.robloxUserId ?? 0, staticPlayers: [...entries.values()].map(e => e.staticValue),
+      dynamicPlayers: [...entries.values()].map(e => e.dynamicValue), hearing, removed: [], txLocks: txLocks.listForServer(placeId, jobId) });
+    const staticPlayers: Record<string, unknown>[] = [];
+    const dynamicPlayers: Record<string, unknown>[] = [];
+    const removed: number[] = [];
+    for (const [id, entry] of entries) {
+      const old = view?.entries.get(id);
+      const staticChanged = !old || old.staticJson !== entry.staticJson;
+      if (staticChanged) staticPlayers.push(entry.staticValue);
+      if (staticChanged || !old || old.dynamicJson !== entry.dynamicJson) dynamicPlayers.push(entry.dynamicValue);
+    }
+    if (view) for (const id of view.entries.keys()) if (!entries.has(id)) removed.push(id);
+    const deltaBody = JSON.stringify({ protocolVersion: 3, complete: true, full: false, sequence: seq,
+      baseSequence: view?.seq ?? 0, localRobloxUserId: local?.robloxUserId ?? 0,
+      staticPlayers, dynamicPlayers, removed,
+      ...(view?.hearingJson !== hearingJson ? { hearing } : {}), txLocks: txLocks.listForServer(placeId, jobId) });
+    view = { seq, revision, entries, hearingJson, fullBody, deltaBody, previousSeq: view?.seq ?? 0 };
+    deltaViews.set(cacheKey, view);
+    if (deltaViews.size > 256) deltaViews.delete(deltaViews.keys().next().value!);
+  }
+  if (since === view.seq) return reply.type("application/json").send(JSON.stringify({
+    protocolVersion: 3, complete: true, full: false, sequence: view.seq, baseSequence: view.seq,
+    staticPlayers: [], dynamicPlayers: [], removed: [] }));
+  return reply.type("application/json").send(since === view.previousSeq ? view.deltaBody : view.fullBody);
 });
 
 app.get<{

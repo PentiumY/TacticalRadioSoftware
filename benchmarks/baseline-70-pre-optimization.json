@@ -1,0 +1,24 @@
+{
+  "kind": "trs-user-supplied-pre-optimization-baseline",
+  "players": 70,
+  "source": "User measurements supplied 2026-11-29; preserve separately from new matched runs",
+  "roblox": {
+    "payloadGenerationP95Ms": 38.36,
+    "payloadGenerationNoObstructionP95Ms": 6.84,
+    "serverHeartbeatP95Ms": 29.85,
+    "serverHeartbeatNoObstructionP95Ms": 16.13,
+    "raycastsPerStateUpdate": 4830,
+    "snapshotBytes": 663000
+  },
+  "bridgeAndSyntheticMumble": {
+    "snapshotBytes": 650000,
+    "aggregateClientBytesPerSecond": 112700000,
+    "aggregateClientMbps": 901.8,
+    "snapshotLatencyP95Ms": 520.55,
+    "completedPolls": 10469,
+    "idealPolls": 21000,
+    "durationSeconds": 60
+  },
+  "hostingUploadMbpsApprox": 104,
+  "limitations": "Synthetic workload. These values do not prove real Roblox Data Ping improvement. KB/MB values were supplied as rounded figures."
+}

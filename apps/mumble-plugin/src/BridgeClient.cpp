@@ -313,8 +313,10 @@ void BridgeClient::run() {
     std::string activeJob;
     std::string oldSelectedUsername;
     bool oldAuto = false;
+    int protocol = 3;
     auto nextDiscovery = std::chrono::steady_clock::time_point{};
     auto nextConfigRead = std::chrono::steady_clock::time_point{};
+    auto lastSuccessfulSnapshot = std::chrono::steady_clock::now();
     BridgeConfig config = m_config;
 
     while (m_running.load()) {
@@ -344,8 +346,12 @@ void BridgeClient::run() {
             client->set_write_timeout(2, 0);
             nextDiscovery = std::chrono::steady_clock::time_point{};
             activePlace = 0;
+            protocol = 3;
+            m_sequence = 0;
+            m_v3Players.clear();
             activeJob.clear();
             m_state.setSnapshot(PluginSnapshot{});
+            lastSuccessfulSnapshot = now;
         }
 
         if (selected != oldSelectedUsername || config.autoSession != oldAuto) {
@@ -354,7 +360,10 @@ void BridgeClient::run() {
             nextDiscovery = std::chrono::steady_clock::time_point{};
             activePlace = 0;
             activeJob.clear();
+            m_sequence = 0;
+            m_v3Players.clear();
             m_state.setSnapshot(PluginSnapshot{});
+            lastSuccessfulSnapshot = now;
         }
 
         if (config.autoSession) {
@@ -365,23 +374,66 @@ void BridgeClient::run() {
                 const bool found = !selected.empty() && discoverSession(*client, selected, newPlace, newJob);
                 if (!found || newPlace != activePlace || newJob != activeJob) {
                     m_state.setSnapshot(PluginSnapshot{});
+                    m_sequence = 0;
+                    m_v3Players.clear();
+                    lastSuccessfulSnapshot = now;
                 }
                 activePlace = found ? newPlace : 0;
                 activeJob = found ? newJob : std::string{};
             }
         } else {
-            if (activePlace != config.placeId || activeJob != config.jobId)
+            if (activePlace != config.placeId || activeJob != config.jobId) {
                 m_state.setSnapshot(PluginSnapshot{});
+                m_sequence = 0;
+                m_v3Players.clear();
+                lastSuccessfulSnapshot = now;
+            }
             activePlace = config.placeId;
             activeJob = config.jobId;
         }
 
         if (activePlace && !activeJob.empty()) {
             std::ostringstream path;
-            path << "/v1/plugin/snapshot?placeId=" << activePlace
+            path << (protocol == 3 ? "/v3/plugin/snapshot?placeId=" :
+                     protocol == 2 ? "/v2/plugin/snapshot?placeId=" : "/v1/plugin/snapshot?placeId=") << activePlace
                  << "&jobId=" << urlEncode(activeJob)
                  << "&localRobloxUsername=" << urlEncode(selected);
-            if (fetchOnce(*client, path.str(), config)) m_hasEverConnected.store(true);
+            if (protocol == 3) path << "&since=" << m_sequence;
+            if (fetchOnce(*client, path.str(), config)) {
+                m_hasEverConnected.store(true);
+                lastSuccessfulSnapshot = now;
+            } else if (protocol > 1 && lastStatus() == "fetch failed: HTTP 404") {
+                protocol--;
+                std::ostringstream legacy;
+                legacy << (protocol == 2 ? "/v2/plugin/snapshot?placeId=" : "/v1/plugin/snapshot?placeId=") << activePlace
+                       << "&jobId=" << urlEncode(activeJob)
+                       << "&localRobloxUsername=" << urlEncode(selected);
+                if (fetchOnce(*client, legacy.str(), config)) {
+                    m_hasEverConnected.store(true);
+                    lastSuccessfulSnapshot = now;
+                }
+            }
+            if (now - lastSuccessfulSnapshot > std::chrono::seconds(2)) {
+                // Keep only local identity so the audio callback mutes all remote
+                // Mumble users until a fresh complete snapshot is available.
+                PluginSnapshot muted;
+                muted.protocolVersion = 3;
+                muted.complete = true;
+                const auto previous = m_state.snapshot();
+                if (previous) {
+                    muted.localRobloxUserId = previous->localRobloxUserId;
+                    for (const auto& player : previous->players) {
+                        if (player.robloxUserId == muted.localRobloxUserId) {
+                            muted.players.push_back(player);
+                            break;
+                        }
+                    }
+                }
+                m_state.setSnapshot(std::move(muted));
+                m_sequence = 0;
+                m_v3Players.clear();
+                lastSuccessfulSnapshot = now;
+            }
         } else if (selected.empty()) {
             setStatus("waiting for Roblox username or Mumble connection");
         }
@@ -405,7 +457,78 @@ bool BridgeClient::fetchOnce(httplib::Client& client, const std::string& path,
             return false;
         }
         const auto parsed = json::parse(response->body);
+        if (parsed.value("protocolVersion", 1) == 3) {
+            const bool full = parsed.value("full", false);
+            const std::uint64_t base = jsonUint64OrZero(parsed, "baseSequence");
+            if (!full && base != m_sequence) {
+                m_sequence = 0;
+                m_v3Players.clear();
+                setStatus("delta sequence mismatch; requesting full state");
+                return false;
+            }
+            if (full) m_v3Players.clear();
+            const auto statics = parsed.find("staticPlayers");
+            if (statics != parsed.end() && statics->is_array()) {
+                for (const auto& value : *statics) {
+                    PlayerRadioState player = parsePlayer(value);
+                    if (player.robloxUserId != 0) m_v3Players[player.robloxUserId] = std::move(player);
+                }
+            }
+            const auto dynamics = parsed.find("dynamicPlayers");
+            if (dynamics != parsed.end() && dynamics->is_array()) {
+                for (const auto& value : *dynamics) {
+                    const auto id = jsonUint64OrZero(value, "robloxUserId");
+                    const auto found = m_v3Players.find(id);
+                    if (found == m_v3Players.end()) {
+                        m_sequence = 0;
+                        m_v3Players.clear();
+                        setStatus("delta missing static player; requesting full state");
+                        return false;
+                    }
+                    auto& player = found->second;
+                    if (value.contains("position") && value["position"].is_object()) player.position = parseVec3(value["position"]);
+                    if (value.contains("lookVector") && value["lookVector"].is_object()) player.lookVector = parseVec3(value["lookVector"]);
+                    player.isPtt = value.value("isPtt", false);
+                    player.radioId = value.value("radioId", "");
+                    const auto txIds = value.value("txSlotIds", json::array());
+                    for (auto& radio : player.radios) {
+                        radio.transmitting = std::any_of(txIds.begin(), txIds.end(),
+                            [&](const json& tx) { return tx.is_number_integer() && tx.get<int>() == radio.id; });
+                    }
+                }
+            }
+            const auto removed = parsed.find("removed");
+            if (removed != parsed.end() && removed->is_array())
+                for (const auto& value : *removed)
+                    if (value.is_number_unsigned()) m_v3Players.erase(value.get<std::uint64_t>());
+            const auto localId = jsonUint64OrZero(parsed, "localRobloxUserId");
+            const auto hearing = parsed.find("hearing");
+            if (hearing != parsed.end() && hearing->is_array()) {
+                const auto local = m_v3Players.find(localId);
+                if (local != m_v3Players.end()) {
+                    json holder = { {"robloxUserId", localId}, {"hearing", *hearing} };
+                    local->second.hearing = parsePlayer(holder).hearing;
+                }
+            }
+            m_sequence = jsonUint64OrZero(parsed, "sequence");
+            PluginSnapshot snapshot;
+            snapshot.protocolVersion = 3;
+            snapshot.complete = parsed.value("complete", false);
+            snapshot.localRobloxUserId = localId;
+            snapshot.nowMs = parsed.value("nowMs", 0ULL);
+            snapshot.players.reserve(m_v3Players.size());
+            for (const auto& entry : m_v3Players) snapshot.players.push_back(entry.second);
+            const auto locks = parsed.find("txLocks");
+            if (locks != parsed.end() && locks->is_array())
+                for (const auto& lock : *locks) snapshot.txLocks.push_back(parseTxLock(lock));
+            const auto playerCount = snapshot.players.size();
+            m_state.setSnapshot(std::move(snapshot));
+            setStatus("snapshot v3 OK players=" + std::to_string(playerCount));
+            return true;
+        }
         PluginSnapshot snapshot;
+        snapshot.protocolVersion = parsed.value("protocolVersion", 1);
+        snapshot.complete = parsed.value("complete", false);
         snapshot.nowMs = parsed.value("nowMs", 0ULL);
         snapshot.localRobloxUserId = jsonUint64OrZero(parsed, "localRobloxUserId");
         const auto playersIt = parsed.find("players");

@@ -7,10 +7,14 @@ export type ActivePlayerSession = {
 
 export class PlayerStateStore {
   private readonly players = new Map<string, PlayerRadioState>();
+  private revision = 0;
 
   upsert(state: PlayerRadioState): void {
     this.players.set(this.key(state.placeId, state.jobId, state.robloxUserId), state);
+    this.revision++;
   }
+
+  getRevision(): number { return this.revision; }
 
   listForServer(placeId: number, jobId: string): PlayerRadioState[] {
     return [...this.players.values()].filter(
@@ -44,6 +48,7 @@ export class PlayerStateStore {
       if (now - state.updatedAtMs > maxAgeMs) {
         this.players.delete(key);
         removed++;
+        this.revision++;
       }
     }
     return removed;

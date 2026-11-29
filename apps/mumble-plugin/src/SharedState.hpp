@@ -65,6 +65,8 @@ struct TxLock {
 };
 
 struct PluginSnapshot {
+    int protocolVersion = 1;
+    bool complete = false;
     std::uint64_t nowMs = 0;
     std::uint64_t localRobloxUserId = 0;
 

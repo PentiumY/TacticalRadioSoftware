@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Version,[switch]$Draft,[switch]$Prerelease,[switch]$AllowDirty)
+param([Parameter(Mandatory)][string]$Version,[switch]$Draft,[switch]$Prerelease,[switch]$AllowDirty,[string]$NotesFile='')
 . "$PSScriptRoot/scripts/Common.ps1"
 Assert-Version $Version
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -25,7 +25,13 @@ if (-not $branch) { throw 'Detached HEAD. Check out the release branch.' }
 Invoke-Tool 'git' @('-C',$root,'push','origin',$branch)
 Invoke-Tool 'git' @('-C',$root,'tag','-a',$tag,'-m',"Tactical Radio $tag")
 Invoke-Tool 'git' @('-C',$root,'push','origin',$tag)
-$args = @('release','create',$tag,$installer,$manifestPath,'--repo','PentiumY/TacticalRadioSoftware','--title',"Tactical Radio $tag",'--notes',"TRS-Mumble bundled installer $tag")
+$args = @('release','create',$tag,$installer,$manifestPath,'--repo','PentiumY/TacticalRadioSoftware','--title',"Tactical Radio $tag")
+if ($NotesFile) {
+    Assert-File $NotesFile
+    $args += @('--notes-file',(Resolve-Path -LiteralPath $NotesFile).Path)
+} else {
+    $args += @('--notes',"TRS-Mumble bundled installer $tag")
+}
 if ($Draft) { $args += '--draft' }
 if ($Prerelease) { $args += '--prerelease' }
 Invoke-Tool 'gh' $args

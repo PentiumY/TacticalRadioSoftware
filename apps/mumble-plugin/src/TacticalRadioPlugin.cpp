@@ -387,6 +387,13 @@ public:
         const std::string remoteUsername = usernameForUserId(userID);
 
         if (remoteUsername.empty()) {
+            const auto current = m_state.snapshot();
+            const std::string selected = m_bridge.selectedRobloxUsername();
+            if (current && current->protocolVersion >= 2 && current->complete &&
+                PositionalCache::findPlayerByUsername(*current, selected) != nullptr) {
+                muteAudio(outputPCM, sampleCount, channelCount);
+                return true;
+            }
             return false;
         }
 
@@ -413,6 +420,10 @@ public:
             PositionalCache::findPlayerByUsername(*snapshot, remoteUsername);
 
         if (remotePlayer == nullptr) {
+            if (snapshot->protocolVersion >= 2 && snapshot->complete) {
+                muteAudio(outputPCM, sampleCount, channelCount);
+                return true;
+            }
             return false;
         }
 

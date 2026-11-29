@@ -65,6 +65,8 @@ Outputs:
 .\Release\publish.ps1 -Version 1.1.0
 ```
 
+For a controlled public test release, use `-Prerelease -NotesFile .\Release\NOTES-v1.1.2.md` with the selected version. The release script publishes the exact installer and manifest from the local build.
+
 Requires `gh auth login`. Publisher verifies installer hash, source commit, and uniqueness of the release tag. It does not rebuild the installer. It pushes the checked-out branch and tag to `PentiumY/TacticalRadioSoftware` and creates a release with both `.exe` and `.manifest.json` assets.
 
 Use `-Draft` to publish a draft. Before publishing, ensure your version is higher than the existing latest public release.
